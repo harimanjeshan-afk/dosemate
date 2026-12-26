@@ -110,6 +110,27 @@ def save_data(data):
         st.stop()
 
 
+def is_due(med, day):
+    if med["frequency"] == "weekly":
+        return med.get("weekday") == DAYS[day.weekday()]
+    if med["frequency"] == "monthly":
+        last = calendar.monthrange(day.year, day.month)[1]  # e.g. 31st -> 30th
+        return day.day == min(med.get("month_day") or 1, last)
+    return True
+
+
+def when_text(med):
+    if med["frequency"] == "weekly":
+        return f"Every {med.get('weekday')}"
+    if med["frequency"] == "monthly":
+        return f"Monthly on day {med.get('month_day')}"
+    return "Daily"
+
+
+def nice_time(t):
+    return datetime.strptime(t, "%H:%M").strftime("%I:%M %p").lstrip("0")
+
+
 def get_today_schedule(data, target_date):
     """All doses for active medicines on target_date, earliest first."""
     day = target_date.isoformat()
@@ -415,6 +436,102 @@ def signed_in():
             time.sleep(3)  # slows down password guessing
             st.error("Wrong password.")
     return False
+
+
+def history_rows(data, pid, start, end):
+    """One row per dose between start and end, up to the current time."""
+    meds = {m["id"]: m for m in person_view(data, pid)["medicines"]}
+    logs = {(l["medicine_id"], l["date"], l["scheduled_time"]): l
+            for l in data["dose_logs"] if l["medicine_id"] in meds}
+    now = now_local().strftime("%Y-%m-%dT%H:%M")
+    rows, day = [], start
+    while day <= min(end, today_local()):
+        iso = day.isoformat()
+        expected = set()
+        for m in meds.values():
+            began = m.get("since") or m["created_at"]
+            stopped = "9999" if m["active"] else m.get("stopped_at", "")
+            if is_due(m, day):
+                expected |= {(m["id"], iso, t) for t in m["times"]
+                             if began[:16] <= f"{iso}T{t}" <= min(now, stopped)}
+        done = {k for k, l in logs.items() if k[1] == iso and l["status"] == "taken"}
+        for key in sorted(expected | done, key=lambda k: k[2]):
+            med = meds[key[0]]
+            rows.append({"Date": iso, "Time": nice_time(key[2]), "Medicine": med["name"],
+                         "Status": "Taken" if key in done else "Not marked"})
+        day += timedelta(days=1)
+    return rows
+
+
+def history_tab(data, pid):
+    st.markdown(f"### {person_name(data, pid)}’s history")
+    period = st.radio("Show by", ["Week", "Month", "Year"], horizontal=True)
+    picked = st.date_input("Containing this date", today_local(), max_value=today_local())
+    if period == "Week":
+        start = picked - timedelta(days=picked.weekday())
+        end = start + timedelta(days=6)
+    elif period == "Month":
+        start = picked.replace(day=1)
+        end = picked.replace(day=calendar.monthrange(picked.year, picked.month)[1])
+    else:
+        start, end = date(picked.year, 1, 1), date(picked.year, 12, 31)
+    st.caption(f"{start:%d %b %Y} to {end:%d %b %Y}")
+    rows = history_rows(data, pid, start, end)
+    if not rows:
+        st.info("No doses recorded for this period.")
+        return
+    taken = sum(r["Status"] == "Taken" for r in rows)
+    for col, label, value in zip(st.columns(3), ["Taken", "Not marked", "Marked taken"],
+                                 [taken, len(rows) - taken, f"{taken * 100 // len(rows)}%"]):
+        col.metric(label, value, border=True)
+    totals = {}
+    for r in rows:
+        key = r["Date"][:7] if period == "Year" else r["Date"]
+        totals.setdefault(key, {"When": key, "Taken": 0, "Not marked": 0})[r["Status"]] += 1
+    st.bar_chart(list(totals.values()), x="When", y=["Taken", "Not marked"], height=220,
+                 color=["#0b6e75", "#d98c00"])
+    with st.expander("See each dose"):
+        st.dataframe(rows[::-1], hide_index=True, width="stretch")
+    st.caption("Not marked means nobody tapped the button. It may still have been given.")
+
+
+def people_tab(data, pid):
+    with st.form("add_person", clear_on_submit=True):
+        new = st.text_input("Add a person (for example Amma, Dad)").strip()
+        if st.form_submit_button("Add person") and new:
+            if new.lower() in [p["name"].lower() for p in data["people"]]:
+                st.error("That name is already used.")
+            else:
+                data["people"].append({"id": uuid.uuid4().hex, "name": new})
+                save_data(data)
+                st.rerun()
+    name = person_name(data, pid)
+    renamed = st.text_input(f"Rename {name}", name, key=f"ren{pid}").strip()
+    others = [p["name"].lower() for p in data["people"] if p["id"] != pid]
+    if st.button("Save new name") and renamed and renamed.lower() not in others:
+        next(p for p in data["people"] if p["id"] == pid)["name"] = renamed
+        save_data(data)
+        st.rerun()
+    if len(data["people"]) > 1:
+        sure = st.checkbox(f"Yes, delete {name} and all their medicines and history",
+                           key=f"sure{pid}")
+        if st.button(f"Remove {name}", disabled=not sure):
+            ids = {m["id"] for m in person_view(data, pid)["medicines"]}
+            data["people"] = [p for p in data["people"] if p["id"] != pid]
+            data["medicines"] = [m for m in data["medicines"] if m["id"] not in ids]
+            data["dose_logs"] = [l for l in data["dose_logs"] if l["medicine_id"] not in ids]
+            save_data(data)
+            st.session_state.pop("person", None)
+            st.rerun()
+
+
+def overview(data):
+    parts = []
+    for p in data["people"]:
+        total, taken, late = day_counts(data, p["id"])
+        text = f"**{p['name']}** {taken}/{total}"
+        parts.append(f"{text} :orange-badge[{late} overdue]" if late else text)
+    st.markdown("Today: " + " · ".join(parts))
 
 
 def main():
